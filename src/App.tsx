@@ -256,6 +256,7 @@ export default function App() {
   const [onlineMembers, setOnlineMembers] = useState<TeamPresence[]>([]);
   const [readTooltipMessageId, setReadTooltipMessageId] = useState<string | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [isTaskFormOpen, setIsTaskFormOpen] = useState(false);
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [newTaskDescription, setNewTaskDescription] = useState('');
   const [newTaskDueDate, setNewTaskDueDate] = useState('');
@@ -1579,6 +1580,7 @@ export default function App() {
     setNewTaskReferenceLink('');
     setTaskInstructionFile(null);
     setTaskAssigneeId('');
+    setIsTaskFormOpen(false);
     if (taskTargetType === 'personal') {
       await recordActivityNotification(
         'task_assigned',
@@ -2296,6 +2298,7 @@ export default function App() {
 
   const openNewTask = () => {
     navigateToTab('tasks');
+    setIsTaskFormOpen(true);
     setShowCreateMenu(false);
     window.setTimeout(() => document.getElementById('new-task-title')?.focus(), 0);
   };
@@ -3632,7 +3635,7 @@ export default function App() {
 
           {activeTab === 'tasks' && (
             <section className="mx-auto max-w-7xl p-5 sm:p-8">
-              <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+              <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h2 className="text-lg font-semibold">Papan tugas</h2>
                   <p className="mt-1 text-xs text-slate-500">
@@ -3640,7 +3643,21 @@ export default function App() {
                   </p>
                 </div>
                 {isWorkspaceLeader && (
+                  <button
+                    type="button"
+                    onClick={() => setIsTaskFormOpen((isOpen) => !isOpen)}
+                    aria-expanded={isTaskFormOpen}
+                    aria-controls="task-create-form"
+                    className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500"
+                  >
+                    + Tugas Baru
+                  </button>
+                )}
+              </div>
+              {isWorkspaceLeader && (
                   <form
+                    id="task-create-form"
+                    hidden={!isTaskFormOpen}
                     onSubmit={handleAddTask}
                     className="w-full space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-5"
                   >
@@ -3738,22 +3755,30 @@ export default function App() {
                           aria-label="Upload file instruksi tugas"
                         />
                       </label>
-                      <button
-                        type="submit"
-                        disabled={
-                          busy ||
-                          !newTaskTitle.trim() ||
-                          (taskTargetType === 'personal' && !taskAssigneeId)
-                        }
-                        className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium hover:bg-indigo-500 disabled:opacity-50"
-                      >
-                        <Plus className="h-4 w-4" />
-                        Buat Tugas Baru
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setIsTaskFormOpen(false)}
+                          className="rounded-lg border border-slate-700 px-4 py-2.5 text-sm font-medium text-slate-300 transition hover:bg-slate-800"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={
+                            busy ||
+                            !newTaskTitle.trim() ||
+                            (taskTargetType === 'personal' && !taskAssigneeId)
+                          }
+                          className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          <Plus className="h-4 w-4" />
+                          Beri Tugas
+                        </button>
+                      </div>
                     </div>
                   </form>
-                )}
-              </div>
+              )}
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                 {taskColumns.map((column) => {
                   const columnTasks = filteredTasks.filter((task) => task.status === column.status);
