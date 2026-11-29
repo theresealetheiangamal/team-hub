@@ -87,6 +87,9 @@ type Task = {
   created_at?: string;
   updated_at?: string;
   completed_at?: string;
+  completed_by?: string | null;
+  review_status?: 'pending' | 'revision' | 'well_done' | null;
+  review_note?: string | null;
   created_by?: string;
   target_type?: 'team' | 'personal';
   assignee_id?: string | null;
@@ -1214,9 +1217,10 @@ export default function App() {
           currentUser?.id,
           profile?.full_name
         );
-        const executorName = task.assignee_id
+        const executorId = task.completed_by || task.assignee_id;
+        const executorName = executorId
           ? getHistoryPersonName(
-              task.assignee_id,
+              executorId,
               members,
               leaders,
               currentUser?.id,
@@ -1272,9 +1276,9 @@ export default function App() {
               currentUser?.id,
               profile?.full_name
             ),
-            task.assignee_id
+            task.completed_by || task.assignee_id
               ? getHistoryPersonName(
-                  task.assignee_id,
+                  task.completed_by || task.assignee_id || undefined,
                   members,
                   leaders,
                   currentUser?.id,
@@ -1491,6 +1495,25 @@ export default function App() {
     showSuccess('Semua notifikasi ditandai sudah dibaca.');
   };
 
+  const markNotificationRead = async (notificationId: string) => {
+    if (!workspace || !session?.user) return;
+    const { error } = await supabase
+      .from('notifications')
+      .update({ is_read: true })
+      .eq('id', notificationId)
+      .eq('workspace_id', workspace.id)
+      .eq('user_id', session.user.id);
+    if (error) {
+      showError(`Notifikasi tidak dapat ditandai sudah dibaca: ${error.message}`);
+      return;
+    }
+    setNotifications((previous) =>
+      previous.map((item) =>
+        item.id === notificationId ? { ...item, is_read: true } : item
+      )
+    );
+  };
+
   const deleteNotification = async (notificationId: string) => {
     if (!session?.user) return;
     const { error } = await supabase
@@ -1644,7 +1667,13 @@ export default function App() {
     const update =
       kind === 'instruction'
         ? { instruction_file_url: fileUrl, instruction_file_name: file.name }
-        : { submission_file_url: fileUrl, submission_file_name: file.name };
+        : {
+            submission_file_url: fileUrl,
+            submission_file_name: file.name,
+            ...(isMember
+              ? { completed_by: session.user.id, review_status: 'pending' as const }
+              : {}),
+          };
     const { error: updateError } = await supabase
       .from('tasks')
       .update(update)
@@ -1666,30 +1695,97 @@ export default function App() {
   };
 
   const updateTaskStatus = async (task: Task, status: Task['status']) => {
+    if (!session?.user) return;
     if (!visibleTasks.some((visibleTask) => visibleTask.id === task.id)) {
       showError('Anda tidak memiliki izin untuk mengubah status tugas ini.');
       return;
     }
     const previousStatus = task.status;
+    const taskUpdate =
+      isMember && status === 'done'
+        ? { status, completed_by: session.user.id, review_status: 'pending' as const }
+        : { status };
     setTasks((previous) =>
-      previous.map((item) => (item.id === task.id ? { ...item, status } : item))
+      previous.map((item) => (item.id === task.id ? { ...item, ...taskUpdate } : item))
     );
     const { error } = await supabase
       .from('tasks')
-      .update({ status })
+      .update(taskUpdate)
       .eq('id', task.id)
       .eq('created_by', activeLeaderId || '');
     if (error) {
       setTasks((previous) =>
         previous.map((item) =>
-          item.id === task.id ? { ...item, status: previousStatus } : item
+          item.id === task.id ? task : item
         )
       );
       showError(`Status tugas tidak dapat diperbarui: ${error.message}`);
       return;
     }
     if (status === 'done' && previousStatus !== 'done') {
-      await notifyTaskLeaderCompletion({ ...task, status });
+      await notifyTaskLeaderCompletion({ ...task, ...taskUpdate });
+    }
+  };
+
+  const reviewTask = async (task: Task, decision: 'revision' | 'well_done') => {
+    if (
+      !isWorkspaceLeader ||
+      task.status !== 'done' ||
+      !visibleTasks.some((visibleTask) => visibleTask.id === task.id)
+    ) {
+      showError('Hanya Leader yang dapat meninjau tugas selesai.');
+      return;
+    }
+    const noteInput =
+      decision === 'revision' ? window.prompt('Catatan singkat perbaikan (opsional):') : null;
+    if (decision === 'revision' && noteInput === null) return;
+    const reviewNote = noteInput?.trim() || '';
+    const taskUpdate =
+      decision === 'revision'
+        ? { status: 'in_progress' as const, review_status: 'revision' as const, review_note: reviewNote }
+        : { review_status: 'well_done' as const };
+    const { error } = await supabase
+      .from('tasks')
+      .update(taskUpdate)
+      .eq('id', task.id)
+      .eq('created_by', activeLeaderId || '');
+    if (error) {
+      showError(`Tinjauan tugas tidak dapat disimpan: ${error.message}`);
+      return;
+    }
+    const updatedTask = { ...task, ...taskUpdate };
+    setTasks((previous) =>
+      previous.map((item) => (item.id === task.id ? updatedTask : item))
+    );
+    const recipientId = task.completed_by || task.assignee_id || undefined;
+    if (decision === 'revision') {
+      const notified = recipientId
+        ? await recordActivityNotification(
+            'task_revision',
+            'Tugas perlu diperbaiki',
+            `Tugas perlu diperbaiki: ${task.title}${reviewNote ? ` - ${reviewNote}` : ''}`,
+            recipientId
+          )
+        : false;
+      if (!recipientId) {
+        showError('Tugas diperbarui, tetapi Member penerima notifikasi tidak dapat ditentukan.');
+      } else if (notified) {
+        showSuccess('Tugas dikembalikan kepada Member untuk diperbaiki.');
+      }
+    } else {
+      const notified = recipientId
+        ? await recordActivityNotification(
+            'task_well_done',
+            'Tugas disetujui',
+            `Well Done! Tugas selesai disetujui Leader: ${task.title}`,
+            recipientId
+          )
+        : false;
+      if (!recipientId) {
+        showError('Tugas diperbarui, tetapi Member penerima notifikasi tidak dapat ditentukan.');
+      } else if (notified) {
+        showSuccess('Tugas disetujui sebagai Well Done.');
+      }
     }
   };
 
@@ -2636,7 +2732,7 @@ export default function App() {
                   type="button"
                   onClick={() => navigateToTab(id)}
                   title={collapsed ? label : undefined}
-                  className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition ${
+                  className={`relative flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition ${
                     activeTab === id
                       ? 'bg-indigo-500/10 font-medium text-indigo-300'
                       : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-100'
@@ -2646,17 +2742,29 @@ export default function App() {
                   {!collapsed && <span className="flex-1 text-left">{label}</span>}
                   {!collapsed && count > 0 && (
                     <span
-                      className={`min-w-5 rounded-md px-1.5 py-0.5 text-center text-[10px] ${
-                        activeTab === id
-                          ? 'bg-indigo-500/15 text-indigo-200'
-                          : 'bg-slate-800 text-slate-500'
+                      className={`min-w-5 px-1.5 py-0.5 text-center text-[10px] ${
+                        id === 'inbox'
+                          ? 'rounded-full bg-red-500 font-semibold text-white'
+                          : `rounded-md ${
+                              activeTab === id
+                                ? 'bg-indigo-500/15 text-indigo-200'
+                                : 'bg-slate-800 text-slate-500'
+                            }`
                       }`}
                     >
                       {count}
                     </span>
                   )}
                   {collapsed && count > 0 && (
-                    <span className="absolute ml-5 mt-[-18px] h-2 w-2 rounded-full bg-indigo-400" />
+                    <span
+                      className={`absolute ml-5 mt-[-18px] ${
+                        id === 'inbox'
+                          ? 'min-w-5 rounded-full bg-red-500 px-1 py-0.5 text-center text-[10px] font-semibold leading-none text-white'
+                          : 'h-2 w-2 rounded-full bg-indigo-400'
+                      }`}
+                    >
+                      {id === 'inbox' ? count : ''}
+                    </span>
                   )}
                 </button>
               </React.Fragment>
@@ -2803,6 +2911,11 @@ export default function App() {
               className="relative rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
             >
               <Bell className="h-4 w-4" />
+              {unreadNotificationCount > 0 && (
+                <span className="absolute -right-1 -top-1 min-w-5 rounded-full bg-red-500 px-1 py-0.5 text-center text-[10px] font-semibold leading-none text-white">
+                  {unreadNotificationCount}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -3827,6 +3940,35 @@ export default function App() {
                                   {task.description}
                                 </p>
                               )}
+                              {task.review_status === 'well_done' && (
+                                <p className="mt-3 inline-flex rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300">
+                                  🌟 Well Done — Disetujui Leader
+                                </p>
+                              )}
+                              {isMember &&
+                                task.status === 'in_progress' &&
+                                task.review_status === 'revision' && (
+                                  <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                                    <p className="font-semibold">🔄 Perlu Perbaikan</p>
+                                    {task.review_note && (
+                                      <p className="mt-1 whitespace-pre-wrap leading-5 text-amber-100/90">
+                                        {task.review_note}
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
+                              {isWorkspaceLeader && task.status === 'done' && (
+                                <p className="mt-3 text-xs font-medium text-emerald-200">
+                                  ✅ Diselesaikan oleh:{' '}
+                                  {getHistoryPersonName(
+                                    task.completed_by || task.assignee_id || undefined,
+                                    members,
+                                    leaders,
+                                    currentUser?.id,
+                                    profile?.full_name
+                                  )}
+                                </p>
+                              )}
                               {task.due_date && formatTaskDeadline(task.due_date) && (
                                 <p
                                   className={`mt-3 inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[10px] ${
@@ -3870,9 +4012,10 @@ export default function App() {
                                   href={task.submission_file_url}
                                   target="_blank"
                                   rel="noreferrer"
+                                  download={task.submission_file_name || true}
                                   className="mt-2 flex w-fit items-center gap-1.5 rounded-md border border-emerald-500/30 px-2.5 py-1.5 text-[11px] text-emerald-300 hover:bg-emerald-500/10"
                                 >
-                                  ✅ Lihat Hasil Kerja
+                                  ✅ Unduh Hasil Kerja
                                   {task.submission_file_name ? ` · ${task.submission_file_name}` : ''}
                                 </a>
                               )}
@@ -3885,39 +4028,63 @@ export default function App() {
                                       ? 'Tugas personal'
                                       : 'Tim'}
                                 </span>
-                                <select
-                                  value={task.status}
-                                  onChange={(event) =>
-                                    void updateTaskStatus(
-                                      task,
-                                      event.target.value as Task['status']
-                                    )
-                                  }
-                                  aria-label={`Ubah status tugas ${task.title}`}
-                                  className="max-w-32 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-[10px] text-slate-400 outline-none focus:border-indigo-500"
-                                >
-                                  {taskColumns.map((status) => (
-                                    <option key={status.status} value={status.status}>
-                                      {status.label}
-                                    </option>
-                                  ))}
-                                </select>
+                                {!(isWorkspaceLeader && task.status === 'done') && (
+                                  <select
+                                    value={task.status}
+                                    onChange={(event) =>
+                                      void updateTaskStatus(
+                                        task,
+                                        event.target.value as Task['status']
+                                      )
+                                    }
+                                    aria-label={`Ubah status tugas ${task.title}`}
+                                    className="max-w-32 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-[10px] text-slate-400 outline-none focus:border-indigo-500"
+                                  >
+                                    {taskColumns.map((status) => (
+                                      <option key={status.status} value={status.status}>
+                                        {status.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
                               </div>
-                              <label className="mt-3 flex w-fit cursor-pointer items-center gap-1.5 rounded-md border border-slate-700 px-3 py-2 text-[11px] text-slate-300 transition hover:border-indigo-500/50 hover:text-indigo-300">
-                                <Upload className="h-3.5 w-3.5" />
-                                {taskUploadBusyId === task.id ? 'Mengunggah...' : '📤 Upload Hasil Kerja'}
-                                <input
-                                  type="file"
-                                  disabled={taskUploadBusyId === task.id}
-                                  onChange={(event) => {
-                                    const file = event.currentTarget.files?.[0];
-                                    event.currentTarget.value = '';
-                                    if (file) void uploadTaskFile(task, file, 'submission');
-                                  }}
-                                  className="hidden"
-                                  aria-label={`Upload hasil tugas ${task.title}`}
-                                />
-                              </label>
+                              {!(isWorkspaceLeader && task.status === 'done') && (
+                                <label className="mt-3 flex w-fit cursor-pointer items-center gap-1.5 rounded-md border border-slate-700 px-3 py-2 text-[11px] text-slate-300 transition hover:border-indigo-500/50 hover:text-indigo-300">
+                                  <Upload className="h-3.5 w-3.5" />
+                                  {taskUploadBusyId === task.id ? 'Mengunggah...' : '📤 Upload Hasil Kerja'}
+                                  <input
+                                    type="file"
+                                    disabled={taskUploadBusyId === task.id}
+                                    onChange={(event) => {
+                                      const file = event.currentTarget.files?.[0];
+                                      event.currentTarget.value = '';
+                                      if (file) void uploadTaskFile(task, file, 'submission');
+                                    }}
+                                    className="hidden"
+                                    aria-label={`Upload hasil tugas ${task.title}`}
+                                  />
+                                </label>
+                              )}
+                              {isWorkspaceLeader &&
+                                task.status === 'done' &&
+                                task.review_status !== 'well_done' && (
+                                  <div className="mt-3 flex gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => void reviewTask(task, 'revision')}
+                                      className="flex-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/20"
+                                    >
+                                      🔄 Perbaikan
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void reviewTask(task, 'well_done')}
+                                      className="flex-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/20"
+                                    >
+                                      🌟 Well Done
+                                    </button>
+                                  </div>
+                                )}
                             </article>
                           ))
                         )}
@@ -4300,6 +4467,11 @@ export default function App() {
                                 {task.status === 'done' ? 'Selesai' : 'Hasil dikirim'}
                               </span>
                             </div>
+                            {task.review_status === 'well_done' && (
+                              <p className="mt-3 inline-flex rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[10px] font-semibold text-emerald-300">
+                                🌟 Well Done — Disetujui Leader
+                              </p>
+                            )}
                             <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2 border-t border-slate-800 pt-3 text-[11px] text-slate-400">
                               <span className="inline-flex items-center gap-1.5">
                                 <Clock3 className="h-3.5 w-3.5 text-slate-500" />
@@ -4689,6 +4861,17 @@ export default function App() {
                           {new Date(notification.created_at).toLocaleString('id-ID')}
                         </time>
                       </div>
+                      {!notification.is_read && (
+                        <button
+                          type="button"
+                          onClick={() => void markNotificationRead(notification.id)}
+                          aria-label={`Tandai notifikasi ${notification.title} sudah dibaca`}
+                          title="Tandai sudah dibaca"
+                          className="shrink-0 rounded-lg p-2 text-slate-500 transition hover:bg-emerald-500/10 hover:text-emerald-300"
+                        >
+                          <Check className="h-4 w-4" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void deleteNotification(notification.id)}
