@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import {
-  AlignLeft,
   Bell,
   CalendarDays,
   Check,
@@ -126,6 +125,7 @@ type DocumentRecord = {
   title: string;
   content: string;
   created_by?: string;
+  created_at?: string;
   updated_at?: string;
 };
 type DocumentRevision = {
@@ -285,6 +285,10 @@ export default function App() {
   const [historySearch, setHistorySearch] = useState('');
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(null);
+  const [isCreatingNote, setIsCreatingNote] = useState(false);
+  const [newDocumentTitle, setNewDocumentTitle] = useState('');
+  const [newDocumentContent, setNewDocumentContent] = useState('');
+  const [isEditingDocument, setIsEditingDocument] = useState(false);
   const [documentTitle, setDocumentTitle] = useState('');
   const [documentContent, setDocumentContent] = useState('');
   const documentTitleInputRef = useRef<HTMLInputElement>(null);
@@ -1408,7 +1412,7 @@ export default function App() {
     documentRevisions.find((revision) => revision.id === selectedRevisionId) ?? null;
 
   useEffect(() => {
-    if (!focusDocumentAfterSelectRef.current || !selectedDocument) return;
+    if (!focusDocumentAfterSelectRef.current || !selectedDocument || !isEditingDocument) return;
     focusDocumentAfterSelectRef.current = false;
     const titleInput = documentTitleInputRef.current;
     if (titleInput) {
@@ -1417,7 +1421,7 @@ export default function App() {
       return;
     }
     documentContentInputRef.current?.focus();
-  }, [selectedDocument, selectedDocumentId]);
+  }, [isEditingDocument, selectedDocument, selectedDocumentId]);
 
   useEffect(() => {
     if (!selectedDocumentId) return;
@@ -2043,58 +2047,38 @@ export default function App() {
   };
 
   const notifyCollaborativeDocument = async (
-    document: DocumentRecord,
-    action: 'menambahkan' | 'memperbarui'
-  ) => {
-    if (!workspace || !session?.user || profile?.role !== 'member' || !activeLeaderId) return;
+    document: DocumentRecord
+  ): Promise<string | null> => {
+    if (!workspace || !session?.user || !activeLeaderId) return null;
     const recipientIds = [...teamUserIds].filter((userId) => userId !== session.user.id);
-    if (recipientIds.length === 0) return;
-    const memberName = profile.full_name || session.user.email || 'Member';
+    if (recipientIds.length === 0) return null;
+    const authorName =
+      profile?.full_name || currentUser?.email || (isWorkspaceLeader ? 'Leader' : 'Member');
     const { error } = await supabase.from('notifications').insert(
       recipientIds.map((userId) => ({
         workspace_id: workspace.id,
         user_id: userId,
         title: 'Notulensi kolaboratif',
-        content: `${memberName} ${action} notulensi: ${document.title || 'Tanpa judul'}`,
+        content: `${authorName} menambahkan notulensi: ${document.title}`,
       }))
     );
     if (error) {
-      showError(`Notulensi tersimpan, tetapi notifikasi kolaboratif gagal dikirim: ${error.message}`);
+      return `Notifikasi kolaboratif gagal dikirim: ${error.message}`;
     }
+    return null;
   };
 
-  const createDocument = async () => {
-    if (!workspace || !session?.user) return;
-    setBusy(true);
-    const { data, error } = await supabase
-      .from('documents')
-      .insert({
-        workspace_id: workspace.id,
-        title: 'Notulensi baru',
-        content: '',
-        created_by: session.user.id,
-      })
-      .select()
-      .single();
-    setBusy(false);
-    if (error) {
-      showError(`Notulensi tidak dapat dibuat: ${error.message}`);
-      return;
-    }
-    const document = data as DocumentRecord;
-    setDocuments((previous) => [document, ...previous]);
-    await notifyCollaborativeDocument(document, 'menambahkan');
-    focusDocumentAfterSelectRef.current = true;
-    setSelectedDocumentId(document.id);
-    setDocumentRevisions([]);
-    setSelectedRevisionId(null);
-    setDocumentTitle(document.title);
-    setDocumentContent(document.content);
+  const createDocument = () => {
+    setSelectedDocumentId(null);
+    setIsEditingDocument(false);
+    setNewDocumentTitle('');
+    setNewDocumentContent('');
+    setIsCreatingNote(true);
     navigateToTab('docs');
     setShowCreateMenu(false);
   };
 
-  const applyDocumentTemplate = async (template: 'meeting' | 'daily') => {
+  const applyDocumentTemplate = (template: 'meeting' | 'daily') => {
     const title = template === 'meeting' ? 'Notulensi Rapat' : 'Laporan Harian';
     const content =
       template === 'meeting'
@@ -2127,20 +2111,28 @@ export default function App() {
             '- ',
           ].join('\n');
 
-    if (selectedDocument) {
-      if (!canEditDocument(selectedDocument)) {
-        showError('Anda tidak memiliki izin untuk mengubah notulensi ini.');
-        return;
-      }
-      setDocumentTitle((current) => current.trim() || title);
-      setDocumentContent((current) =>
-        current ? `${current}${current.endsWith('\n') ? '\n' : '\n\n'}${content}` : content
-      );
-      documentContentInputRef.current?.focus();
+    setNewDocumentTitle(title);
+    setNewDocumentContent(content);
+    setIsCreatingNote(true);
+    navigateToTab('docs');
+  };
+
+  const cancelCreateDocument = () => {
+    setIsCreatingNote(false);
+    setNewDocumentTitle('');
+    setNewDocumentContent('');
+  };
+
+  const handleCreateDocument = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!workspace || !session?.user) return;
+    const title = newDocumentTitle.trim();
+    const content = newDocumentContent.trim();
+    if (!title || !content) {
+      showError('Judul dan isi notulensi wajib diisi.');
       return;
     }
 
-    if (!workspace || !session?.user) return;
     setBusy(true);
     const { data, error } = await supabase
       .from('documents')
@@ -2152,22 +2144,51 @@ export default function App() {
       })
       .select()
       .single();
-    setBusy(false);
     if (error) {
-      showError(`Notulensi dari template tidak dapat dibuat: ${error.message}`);
+      setBusy(false);
+      showError(`Notulensi tidak dapat disimpan: ${error.message}`);
       return;
     }
 
     const document = data as DocumentRecord;
     setDocuments((previous) => [document, ...previous]);
-    await notifyCollaborativeDocument(document, 'menambahkan');
-    focusDocumentAfterSelectRef.current = true;
     setSelectedDocumentId(document.id);
+    setIsCreatingNote(false);
+    setIsEditingDocument(false);
     setDocumentRevisions([]);
     setSelectedRevisionId(null);
     setDocumentTitle(document.title);
     setDocumentContent(document.content);
-    navigateToTab('docs');
+    setNewDocumentTitle('');
+    setNewDocumentContent('');
+
+    const { data: revision, error: revisionError } = await supabase
+      .from('document_revisions')
+      .insert({
+        document_id: document.id,
+        title: document.title,
+        content: document.content,
+        saved_by: session.user.id,
+      })
+      .select()
+      .single();
+    if (!revisionError && revision) {
+      const savedRevision = revision as DocumentRevision;
+      setDocumentRevisions([savedRevision]);
+      setSelectedRevisionId(savedRevision.id);
+    }
+
+    const notificationError = await notifyCollaborativeDocument(document);
+    setBusy(false);
+    const saveWarnings = [
+      revisionError && `snapshot riwayat gagal dibuat: ${revisionError.message}`,
+      notificationError,
+    ].filter(Boolean);
+    if (saveWarnings.length > 0) {
+      showError(`Notulensi berhasil disimpan, tetapi ${saveWarnings.join(' · ')}.`);
+    } else {
+      showSuccess('Notulensi berhasil disimpan.');
+    }
   };
 
   const handleSaveDocument = async (event: FormEvent<HTMLFormElement>) => {
@@ -2205,8 +2226,6 @@ export default function App() {
     );
     setDocumentTitle(saved.title);
     setDocumentContent(saved.content);
-    await notifyCollaborativeDocument(saved, 'memperbarui');
-
     const { data: revision, error: revisionError } = await supabase
       .from('document_revisions')
       .insert({
@@ -2233,6 +2252,7 @@ export default function App() {
       );
       setSelectedRevisionId(savedRevision.id);
     }
+    setIsEditingDocument(false);
     showSuccess('Notulensi berhasil disimpan.');
   };
 
@@ -2376,6 +2396,8 @@ export default function App() {
 
   const selectDocument = (document: DocumentRecord) => {
     setSelectedDocumentId(document.id);
+    setIsCreatingNote(false);
+    setIsEditingDocument(false);
     setDocumentRevisions([]);
     setSelectedRevisionId(null);
     setDocumentTitle(document.title);
@@ -2384,18 +2406,11 @@ export default function App() {
 
   const editDocument = (document: DocumentRecord) => {
     if (!canEditDocument(document)) return;
-    if (selectedDocumentId === document.id) {
-      const titleInput = documentTitleInputRef.current;
-      if (titleInput) {
-        titleInput.focus();
-        titleInput.setSelectionRange(titleInput.value.length, titleInput.value.length);
-      } else {
-        documentContentInputRef.current?.focus();
-      }
-      return;
+    if (selectedDocumentId !== document.id) {
+      selectDocument(document);
     }
+    setIsEditingDocument(true);
     focusDocumentAfterSelectRef.current = true;
-    selectDocument(document);
   };
 
   const deleteDocument = async (document: DocumentRecord) => {
@@ -2424,6 +2439,7 @@ export default function App() {
     setDocuments((previous) => previous.filter((item) => item.id !== document.id));
     if (selectedDocumentId === document.id) {
       setSelectedDocumentId(null);
+      setIsEditingDocument(false);
       setDocumentRevisions([]);
       setSelectedRevisionId(null);
       setDocumentTitle('');
@@ -4348,292 +4364,354 @@ export default function App() {
           )}
 
           {activeTab === 'docs' && (
-            <section className="flex min-h-full">
-              <aside
-                className={`w-full shrink-0 border-r border-slate-800 bg-slate-950/50 p-4 sm:w-64 ${
-                  selectedDocument ? 'hidden sm:block' : 'block'
-                }`}
-              >
-                <div className="mb-4 flex items-center justify-between">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Daftar Notulensi
+            <section className="mx-auto w-full max-w-6xl p-4 sm:p-8">
+              <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold text-slate-100">Notulensi</h2>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Riwayat catatan kolaboratif tim
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => void createDocument()}
-                    disabled={busy}
-                    aria-label="Buat notulensi baru"
-                    className="rounded-md p-1.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
-                  >
-                    <Plus className="h-4 w-4" />
-                  </button>
                 </div>
-                <div className="space-y-1">
-                  {filteredDocuments.map((document) => {
-                    const isSelected = selectedDocumentId === document.id;
-                    return (
-                      <div
-                        key={document.id}
-                        className={`group flex items-center rounded-lg transition ${
-                          isSelected ? 'bg-slate-800' : 'hover:bg-slate-900'
-                        }`}
+                <button
+                  type="button"
+                  onClick={() => (isCreatingNote ? cancelCreateDocument() : createDocument())}
+                  aria-expanded={isCreatingNote}
+                  aria-controls="new-note-form"
+                  className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500"
+                >
+                  <Plus className="h-4 w-4" />
+                  + Notulensi Baru
+                </button>
+              </header>
+
+              {isCreatingNote && (
+                <form
+                  id="new-note-form"
+                  onSubmit={handleCreateDocument}
+                  className="mb-8 space-y-4 rounded-xl border border-indigo-500/20 bg-slate-900 p-4 sm:p-6"
+                >
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => applyDocumentTemplate('meeting')}
+                      disabled={busy}
+                      className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-50"
+                    >
+                      📋 Template Notulensi Rapat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyDocumentTemplate('daily')}
+                      disabled={busy}
+                      className="rounded-lg border border-violet-500/25 bg-violet-500/10 px-3 py-2 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-50"
+                    >
+                      📝 Template Laporan Harian
+                    </button>
+                  </div>
+                  <label className="block text-xs font-medium text-slate-300">
+                    Judul Notulensi
+                    <input
+                      required
+                      value={newDocumentTitle}
+                      onChange={(event) => setNewDocumentTitle(event.target.value)}
+                      aria-label="Judul Notulensi"
+                      placeholder="Masukkan judul notulensi"
+                      className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-indigo-500"
+                    />
+                  </label>
+                  <label className="block text-xs font-medium text-slate-300">
+                    Isi Notulensi
+                    <textarea
+                      required
+                      value={newDocumentContent}
+                      onChange={(event) => setNewDocumentContent(event.target.value)}
+                      aria-label="Isi notulensi"
+                      rows={10}
+                      placeholder="Tuliskan isi notulensi..."
+                      className="mt-1.5 w-full resize-y rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm leading-6 text-slate-100 outline-none focus:border-indigo-500"
+                    />
+                  </label>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={cancelCreateDocument}
+                      disabled={busy}
+                      className="rounded-lg border border-slate-700 px-4 py-2.5 text-sm text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      <Check className="h-4 w-4" />
+                      {busy ? 'Menyimpan...' : 'Simpan Notulensi'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {selectedDocument ? (
+                <article className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 p-4 sm:p-6">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedDocumentId(null);
+                          setIsEditingDocument(false);
+                        }}
+                        className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
                       >
-                        <button
-                          type="button"
-                          onClick={() => selectDocument(document)}
-                          className={`flex min-w-0 flex-1 items-center gap-2 px-2.5 py-2 text-left text-xs ${
-                            isSelected ? 'text-slate-100' : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-                          <span className="truncate">{document.title || 'Tanpa judul'}</span>
-                        </button>
-                        {canEditDocument(document) && (
-                          <div
-                            className={`flex shrink-0 items-center pr-1 transition-opacity ${
-                              isSelected
-                                ? 'opacity-100'
-                                : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => editDocument(document)}
-                              title="Edit notulensi"
-                              aria-label={`Edit notulensi ${document.title || 'Tanpa judul'}`}
-                              className="rounded-md p-1.5 text-slate-500 transition hover:bg-slate-700 hover:text-indigo-300"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void deleteDocument(document)}
-                              disabled={busy}
-                              title="Hapus notulensi"
-                              aria-label={`Hapus notulensi ${document.title || 'Tanpa judul'}`}
-                              className="rounded-md p-1.5 text-slate-500 transition hover:bg-red-500/10 hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-50"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {filteredDocuments.length === 0 && (
-                    <p className="px-2 py-4 text-center text-[11px] text-slate-600">
-                      Belum ada notulensi
-                    </p>
-                  )}
-                </div>
-              </aside>
-              <div
-                className={`min-w-0 flex-1 flex-col ${
-                  selectedDocument ? 'flex' : 'hidden sm:flex'
-                }`}
-              >
-                {selectedDocument ? (
-                  <>
-                    {canEditDocument(selectedDocument) && (
-                      <div className="flex flex-wrap gap-2 border-b border-slate-800 bg-slate-950/60 px-4 py-3 sm:px-8">
-                        <button
-                          type="button"
-                          onClick={() => void applyDocumentTemplate('meeting')}
-                          disabled={busy}
-                          className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-50"
-                        >
-                          📋 Template Notulensi Rapat
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void applyDocumentTemplate('daily')}
-                          disabled={busy}
-                          className="rounded-lg border border-violet-500/25 bg-violet-500/10 px-3 py-2 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-50"
-                        >
-                          📝 Template Laporan Harian
-                        </button>
-                      </div>
-                    )}
-                    <form onSubmit={handleSaveDocument} className="flex flex-col">
-                      <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-4 py-3 sm:px-8">
-                        <div className="min-w-0 flex-1">
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        ← Kembali ke Daftar
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={printDocument}
+                        className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
+                      >
+                        <Printer className="h-3.5 w-3.5" />
+                        🖨️ Cetak / PDF
+                      </button>
+                      {canEditDocument(selectedDocument) && !isEditingDocument && (
+                        <>
                           <button
                             type="button"
-                            onClick={() => setSelectedDocumentId(null)}
-                            className="mb-2 inline-flex items-center gap-1 text-[11px] text-indigo-300 hover:text-indigo-200 sm:hidden"
+                            onClick={() => editDocument(selectedDocument)}
+                            className="flex items-center gap-1.5 rounded-lg border border-indigo-500/30 px-3 py-2 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/10"
                           >
-                            <ChevronLeft className="h-3.5 w-3.5" />
-                            Daftar Notulensi
+                            <Pencil className="h-3.5 w-3.5" />
+                            Edit
                           </button>
-                          <input
-                            value={documentTitle}
-                            onChange={(event) => setDocumentTitle(event.target.value)}
-                            readOnly={!canEditDocument(selectedDocument)}
-                            ref={documentTitleInputRef}
-                            aria-label="Judul notulensi"
-                            className="w-full bg-transparent text-base font-semibold text-slate-100 outline-none placeholder:text-slate-600"
-                            placeholder="Tanpa judul"
-                          />
-                          <p className="mt-1 text-[10px] text-slate-600">
-                            {selectedDocument.updated_at
-                              ? `Diperbarui ${new Date(selectedDocument.updated_at).toLocaleString('id-ID')}`
-                              : 'Notulensi kolaboratif'}
-                          </p>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
                           <button
                             type="button"
-                            onClick={printDocument}
-                            className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-600 hover:bg-slate-800 hover:text-slate-100"
+                            onClick={() => void deleteDocument(selectedDocument)}
+                            disabled={busy}
+                            className="flex items-center gap-1.5 rounded-lg border border-red-500/30 px-3 py-2 text-xs font-medium text-red-300 transition hover:bg-red-500/10 disabled:opacity-50"
                           >
-                            <Printer className="h-3.5 w-3.5" />
-                            Cetak / PDF
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Hapus
                           </button>
-                          {canEditDocument(selectedDocument) && (
-                            <button
-                              type="submit"
-                              disabled={busy}
-                              className="flex items-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                              Simpan
-                            </button>
-                          )}
-                        </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {isEditingDocument ? (
+                    <form onSubmit={handleSaveDocument} className="space-y-4 p-4 sm:p-6">
+                      <label className="block text-xs font-medium text-slate-300">
+                        Judul Notulensi
+                        <input
+                          required
+                          value={documentTitle}
+                          onChange={(event) => setDocumentTitle(event.target.value)}
+                          ref={documentTitleInputRef}
+                          aria-label="Judul notulensi"
+                          className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-indigo-500"
+                        />
+                      </label>
+                      <label className="block text-xs font-medium text-slate-300">
+                        Isi Notulensi
+                        <textarea
+                          required
+                          value={documentContent}
+                          onChange={(event) => setDocumentContent(event.target.value)}
+                          ref={documentContentInputRef}
+                          aria-label="Isi notulensi"
+                          rows={14}
+                          className="mt-1.5 w-full resize-y rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm leading-6 text-slate-100 outline-none focus:border-indigo-500"
+                        />
+                      </label>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDocumentTitle(selectedDocument.title);
+                            setDocumentContent(selectedDocument.content);
+                            setIsEditingDocument(false);
+                          }}
+                          disabled={busy}
+                          className="rounded-lg border border-slate-700 px-4 py-2.5 text-sm text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={busy}
+                          className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          <Check className="h-4 w-4" />
+                          Simpan
+                        </button>
                       </div>
-                      <textarea
-                        value={documentContent}
-                        onChange={(event) => setDocumentContent(event.target.value)}
-                        readOnly={!canEditDocument(selectedDocument)}
-                        ref={documentContentInputRef}
-                        aria-label="Isi notulensi"
-                        placeholder="Mulai menulis notulensi tim..."
-                        className="h-[45vh] min-h-96 w-full flex-none resize-y bg-slate-950 px-5 py-6 text-sm leading-7 text-slate-300 outline-none placeholder:text-slate-700 sm:px-10"
-                      />
                     </form>
-                    <section className="border-t border-slate-800 bg-slate-950/60 p-4 sm:p-6">
-                      <div className="mb-4 flex items-center gap-2">
-                        <History className="h-4 w-4 text-indigo-300" />
-                        <div>
-                          <h3 className="text-sm font-semibold text-slate-200">
-                            Riwayat Catatan (Versi Tersimpan)
-                          </h3>
-                          <p className="mt-1 text-[11px] text-slate-500">
-                            Snapshot tersimpan setiap kali notulensi disimpan atau dipulihkan.
-                          </p>
-                        </div>
+                  ) : (
+                    <div className="p-4 sm:p-6">
+                      <h3 className="text-lg font-semibold text-slate-100">
+                        {selectedDocument.title || 'Tanpa judul'}
+                      </h3>
+                      <p className="mt-1 text-xs text-slate-500">
+                        ✍️ Dibuat oleh:{' '}
+                        {getHistoryPersonName(
+                          selectedDocument.created_by,
+                          members,
+                          leaders,
+                          currentUser?.id,
+                          profile?.full_name
+                        )}
+                        {' · '}
+                        {selectedDocument.created_at || selectedDocument.updated_at
+                          ? new Date(
+                              selectedDocument.created_at || selectedDocument.updated_at!
+                            ).toLocaleString('id-ID', {
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
+                            })
+                          : 'Tanggal tidak tersedia'}
+                      </p>
+                      <pre className="mt-6 min-h-48 whitespace-pre-wrap break-words font-sans text-sm leading-7 text-slate-300">
+                        {selectedDocument.content}
+                      </pre>
+                    </div>
+                  )}
+                  <section className="border-t border-slate-800 bg-slate-950/40 p-4 sm:p-6">
+                    <div className="mb-4 flex items-center gap-2">
+                      <History className="h-4 w-4 text-indigo-300" />
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-200">
+                          Riwayat Catatan (Versi Tersimpan)
+                        </h3>
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          Snapshot tersimpan setiap kali notulensi disimpan atau dipulihkan.
+                        </p>
                       </div>
-                      {documentRevisions.length === 0 ? (
-                        <div className="rounded-lg border border-dashed border-slate-800 p-5 text-center text-xs text-slate-500">
-                          Belum ada versi tersimpan untuk notulensi ini.
+                    </div>
+                    {documentRevisions.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-slate-800 p-5 text-center text-xs text-slate-500">
+                        Belum ada versi tersimpan untuk notulensi ini.
+                      </div>
+                    ) : (
+                      <div className="grid gap-4 lg:grid-cols-[minmax(190px,0.7fr)_minmax(0,1.3fr)]">
+                        <div className="max-h-72 space-y-1 overflow-y-auto rounded-lg border border-slate-800 bg-slate-900/70 p-2">
+                          {documentRevisions.map((revision) => (
+                            <button
+                              type="button"
+                              key={revision.id}
+                              onClick={() => setSelectedRevisionId(revision.id)}
+                              className={`w-full rounded-md px-3 py-2.5 text-left transition ${
+                                selectedRevisionId === revision.id
+                                  ? 'bg-indigo-500/10 text-indigo-200'
+                                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                              }`}
+                            >
+                              <span className="block truncate text-xs font-medium">
+                                {revision.title || 'Tanpa judul'}
+                              </span>
+                              <time className="mt-1 block text-[10px] text-slate-600">
+                                {new Date(revision.created_at).toLocaleString('id-ID', {
+                                  dateStyle: 'medium',
+                                  timeStyle: 'short',
+                                })}
+                              </time>
+                            </button>
+                          ))}
                         </div>
-                      ) : (
-                        <div className="grid gap-4 lg:grid-cols-[minmax(190px,0.7fr)_minmax(0,1.3fr)]">
-                          <div className="max-h-72 space-y-1 overflow-y-auto rounded-lg border border-slate-800 bg-slate-900/70 p-2">
-                            {documentRevisions.map((revision) => (
-                              <button
-                                type="button"
-                                key={revision.id}
-                                onClick={() => setSelectedRevisionId(revision.id)}
-                                className={`w-full rounded-md px-3 py-2.5 text-left transition ${
-                                  selectedRevisionId === revision.id
-                                    ? 'bg-indigo-500/10 text-indigo-200'
-                                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-                                }`}
-                              >
-                                <span className="block truncate text-xs font-medium">
-                                  {revision.title || 'Tanpa judul'}
-                                </span>
-                                <time className="mt-1 block text-[10px] text-slate-600">
-                                  {new Date(revision.created_at).toLocaleString('id-ID', {
+                        {selectedRevision ? (
+                          <div className="flex min-w-0 flex-col rounded-lg border border-slate-800 bg-slate-900 p-4">
+                            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                              <div className="min-w-0">
+                                <p className="truncate text-xs font-semibold text-slate-200">
+                                  {selectedRevision.title || 'Tanpa judul'}
+                                </p>
+                                <time className="mt-1 block text-[10px] text-slate-500">
+                                  Disimpan{' '}
+                                  {new Date(selectedRevision.created_at).toLocaleString('id-ID', {
                                     dateStyle: 'medium',
                                     timeStyle: 'short',
                                   })}
                                 </time>
-                              </button>
-                            ))}
-                          </div>
-                          {selectedRevision ? (
-                            <div className="flex min-w-0 flex-col rounded-lg border border-slate-800 bg-slate-900 p-4">
-                              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                                <div className="min-w-0">
-                                  <p className="truncate text-xs font-semibold text-slate-200">
-                                    {selectedRevision.title || 'Tanpa judul'}
-                                  </p>
-                                  <time className="mt-1 block text-[10px] text-slate-500">
-                                    Disimpan{' '}
-                                    {new Date(selectedRevision.created_at).toLocaleString('id-ID', {
-                                      dateStyle: 'medium',
-                                      timeStyle: 'short',
-                                    })}
-                                  </time>
-                                </div>
-                                {canEditDocument(selectedDocument) && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void restoreDocumentRevision(selectedRevision)}
-                                    disabled={busy}
-                                    className="flex shrink-0 items-center gap-1.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-50"
-                                  >
-                                    <RotateCcw className="h-3.5 w-3.5" />
-                                    Pulihkan Versi Ini
-                                  </button>
-                                )}
                               </div>
-                              <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-sans text-xs leading-5 text-slate-400">
-                                {selectedRevision.content || 'Versi ini tidak berisi catatan.'}
-                              </pre>
+                              {canEditDocument(selectedDocument) && (
+                                <button
+                                  type="button"
+                                  onClick={() => void restoreDocumentRevision(selectedRevision)}
+                                  disabled={busy}
+                                  className="flex shrink-0 items-center gap-1.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                  Pulihkan Versi Ini
+                                </button>
+                              )}
                             </div>
-                          ) : (
-                            <div className="flex items-center justify-center rounded-lg border border-dashed border-slate-800 p-6 text-xs text-slate-500">
-                              Pilih versi untuk melihat pratinjau isinya.
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </section>
-                  </>
-                ) : (
-                  <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-                    <div className="rounded-2xl bg-indigo-500/10 p-4 text-indigo-300">
-                      <AlignLeft className="h-7 w-7" />
-                    </div>
-                    <h2 className="mt-4 text-sm font-semibold text-slate-200">
-                      Ruang notulensi tim
-                    </h2>
-                    <p className="mt-1 max-w-sm text-xs leading-5 text-slate-500">
-                      Buat dan simpan notulensi rapat serta catatan tim di satu tempat.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => void createDocument()}
-                      disabled={busy}
-                      className="mt-5 flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium hover:bg-indigo-500 disabled:opacity-50"
-                    >
-                      <Plus className="h-4 w-4" />
-                      Buat notulensi pertama
-                    </button>
-                    <div className="mt-3 flex flex-wrap justify-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void applyDocumentTemplate('meeting')}
-                        disabled={busy}
-                        className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-50"
-                      >
-                        📋 Template Notulensi Rapat
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void applyDocumentTemplate('daily')}
-                        disabled={busy}
-                        className="rounded-lg border border-violet-500/25 bg-violet-500/10 px-3 py-2 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-50"
-                      >
-                        📝 Template Laporan Harian
-                      </button>
-                    </div>
+                            <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-sans text-xs leading-5 text-slate-400">
+                              {selectedRevision.content || 'Versi ini tidak berisi catatan.'}
+                            </pre>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-center rounded-lg border border-dashed border-slate-800 p-6 text-xs text-slate-500">
+                            Pilih versi untuk melihat pratinjau isinya.
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                </article>
+              ) : (
+                <section>
+                  <div className="mb-4 flex items-center gap-2">
+                    <History className="h-4 w-4 text-indigo-300" />
+                    <h3 className="text-sm font-semibold text-slate-200">Riwayat Notulensi</h3>
                   </div>
-                )}
-              </div>
+                  {filteredDocuments.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-500">
+                      Belum ada notulensi untuk ditampilkan.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {filteredDocuments.map((document) => (
+                        <button
+                          type="button"
+                          key={document.id}
+                          onClick={() => selectDocument(document)}
+                          className="flex w-full items-start gap-3 rounded-xl border border-slate-800 bg-slate-900 p-4 text-left transition hover:border-indigo-500/40 hover:bg-slate-900/80 sm:items-center sm:p-5"
+                        >
+                          <span className="mt-0.5 rounded-lg bg-indigo-500/10 p-2 text-indigo-300 sm:mt-0">
+                            <FileText className="h-4 w-4" />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-sm font-semibold text-slate-100">
+                              {document.title || 'Tanpa judul'}
+                            </span>
+                            <span className="mt-1 block text-xs text-slate-400">
+                              ✍️ Dibuat oleh:{' '}
+                              {getHistoryPersonName(
+                                document.created_by,
+                                members,
+                                leaders,
+                                currentUser?.id,
+                                profile?.full_name
+                              )}
+                            </span>
+                          </span>
+                          <time className="shrink-0 text-[11px] text-slate-500">
+                            {document.created_at || document.updated_at
+                              ? new Date(
+                                  document.created_at || document.updated_at!
+                                ).toLocaleString('id-ID', {
+                                  dateStyle: 'medium',
+                                  timeStyle: 'short',
+                                })
+                              : 'Tanggal tidak tersedia'}
+                          </time>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
             </section>
           )}
 
