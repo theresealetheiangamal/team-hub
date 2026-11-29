@@ -23,6 +23,7 @@ import {
   Menu,
   MessageSquare,
   MoreHorizontal,
+  Paperclip,
   Pencil,
   Plus,
   Printer,
@@ -70,6 +71,9 @@ type TeamMessage = {
   content: string;
   created_at: string;
   read_by?: string[] | null;
+  attachment_url?: string | null;
+  attachment_name?: string | null;
+  attachment_type?: 'image' | 'file' | null;
 };
 type TeamPresence = {
   user_id: string;
@@ -256,6 +260,8 @@ export default function App() {
   const [activeChannel, setActiveChannel] = useState<Channel | null>(null);
   const [messages, setMessages] = useState<TeamMessage[]>([]);
   const [newMessage, setNewMessage] = useState('');
+  const [chatAttachmentBusy, setChatAttachmentBusy] = useState(false);
+  const chatAttachmentInputRef = useRef<HTMLInputElement>(null);
   const [onlineMembers, setOnlineMembers] = useState<TeamPresence[]>([]);
   const [readTooltipMessageId, setReadTooltipMessageId] = useState<string | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -1103,6 +1109,30 @@ export default function App() {
         .slice(0, 5),
     [visibleTasks]
   );
+  const memberCompletedTasks = useMemo(
+    () =>
+      visibleTasks.filter(
+        (task) =>
+          task.status === 'done' &&
+          (task.completed_by === currentUser?.id ||
+            (task.target_type === 'personal' && task.assignee_id === currentUser?.id))
+      ),
+    [currentUser?.id, visibleTasks]
+  );
+  const memberOnTimeTasks = memberCompletedTasks.filter((task) => {
+    if (!task.due_date) return false;
+    const completedAt = task.completed_at || task.updated_at;
+    return Boolean(
+      completedAt &&
+        new Date(completedAt).getTime() <= new Date(task.due_date).getTime()
+    );
+  });
+  const memberDueCompletedTasks = memberCompletedTasks.filter(
+    (task) => Boolean(task.due_date && (task.completed_at || task.updated_at))
+  );
+  const memberOnTimeRate = memberDueCompletedTasks.length
+    ? Math.round((memberOnTimeTasks.length / memberDueCompletedTasks.length) * 100)
+    : null;
   const tasksWithUpcomingDeadlines = useMemo(
     () =>
       visibleTasks
@@ -1452,6 +1482,50 @@ export default function App() {
     await fetchMessages();
   };
 
+  const handleChatAttachment = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = '';
+    if (!file || !workspace || !activeChannel || !session?.user || !activeLeaderId) return;
+
+    setChatAttachmentBusy(true);
+    const fileName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const path = `chat-attachments/${workspace.id}/${crypto.randomUUID()}-${fileName}`;
+    const { error: uploadError } = await supabase.storage
+      .from('task-files')
+      .upload(path, file, { contentType: file.type || undefined });
+    if (uploadError) {
+      setChatAttachmentBusy(false);
+      showError(`Lampiran tidak dapat diunggah: ${uploadError.message}`);
+      return;
+    }
+
+    const attachmentUrl = supabase.storage.from('task-files').getPublicUrl(path).data.publicUrl;
+    const content = newMessage.trim();
+    const { error: messageError } = await supabase.from('messages').insert({
+      channel_id: activeChannel.id,
+      sender_id: session.user.id,
+      leader_group_id: activeLeaderId,
+      content,
+      attachment_url: attachmentUrl,
+      attachment_name: file.name,
+      attachment_type: file.type.startsWith('image/') ? 'image' : 'file',
+    });
+    setChatAttachmentBusy(false);
+    if (messageError) {
+      const { error: cleanupError } = await supabase.storage.from('task-files').remove([path]);
+      showError(
+        cleanupError
+          ? `Lampiran terunggah, tetapi pesan gagal dikirim: ${messageError.message}. File sementara juga gagal dibersihkan: ${cleanupError.message}`
+          : `Pesan dengan lampiran tidak terkirim: ${messageError.message}`
+      );
+      return;
+    }
+
+    setNewMessage('');
+    trackTypingStatus(false);
+    await fetchMessages();
+  };
+
   const recordActivityNotification = async (
     _type: string,
     title: string,
@@ -1703,7 +1777,12 @@ export default function App() {
     const previousStatus = task.status;
     const taskUpdate =
       isMember && status === 'done'
-        ? { status, completed_by: session.user.id, review_status: 'pending' as const }
+        ? {
+            status,
+            completed_by: session.user.id,
+            completed_at: new Date().toISOString(),
+            review_status: 'pending' as const,
+          }
         : { status };
     setTasks((previous) =>
       previous.map((item) => (item.id === task.id ? { ...item, ...taskUpdate } : item))
@@ -2013,6 +2092,82 @@ export default function App() {
     setDocumentContent(document.content);
     navigateToTab('docs');
     setShowCreateMenu(false);
+  };
+
+  const applyDocumentTemplate = async (template: 'meeting' | 'daily') => {
+    const title = template === 'meeting' ? 'Notulensi Rapat' : 'Laporan Harian';
+    const content =
+      template === 'meeting'
+        ? [
+            'HARI / TANGGAL :',
+            'TEMPAT / MEDIA :',
+            'PIMPINAN RAPAT :',
+            'PESERTA HADIR  :',
+            '',
+            '1. AGENDA PEMBAHASAN:',
+            '- ',
+            '',
+            '2. POIN DISKUSI & MASUKAN:',
+            '- ',
+            '',
+            '3. KEPUTUSAN & TINDAK LANJUT:',
+            '- [PIC] - [Target Waktu]',
+          ].join('\n')
+        : [
+            'TANGGAL KEGIATAN :',
+            'LOKASI / BIDANG  :',
+            '',
+            '1. KEGIATAN YANG DILAKSANAKAN:',
+            '- ',
+            '',
+            '2. HASIL / CAPAIAN:',
+            '- ',
+            '',
+            '3. KENDALA & RENCANA BERIKUTNYA:',
+            '- ',
+          ].join('\n');
+
+    if (selectedDocument) {
+      if (!canEditDocument(selectedDocument)) {
+        showError('Anda tidak memiliki izin untuk mengubah notulensi ini.');
+        return;
+      }
+      setDocumentTitle((current) => current.trim() || title);
+      setDocumentContent((current) =>
+        current ? `${current}${current.endsWith('\n') ? '\n' : '\n\n'}${content}` : content
+      );
+      documentContentInputRef.current?.focus();
+      return;
+    }
+
+    if (!workspace || !session?.user) return;
+    setBusy(true);
+    const { data, error } = await supabase
+      .from('documents')
+      .insert({
+        workspace_id: workspace.id,
+        title,
+        content,
+        created_by: session.user.id,
+      })
+      .select()
+      .single();
+    setBusy(false);
+    if (error) {
+      showError(`Notulensi dari template tidak dapat dibuat: ${error.message}`);
+      return;
+    }
+
+    const document = data as DocumentRecord;
+    setDocuments((previous) => [document, ...previous]);
+    await notifyCollaborativeDocument(document, 'menambahkan');
+    focusDocumentAfterSelectRef.current = true;
+    setSelectedDocumentId(document.id);
+    setDocumentRevisions([]);
+    setSelectedRevisionId(null);
+    setDocumentTitle(document.title);
+    setDocumentContent(document.content);
+    navigateToTab('docs');
   };
 
   const handleSaveDocument = async (event: FormEvent<HTMLFormElement>) => {
@@ -3073,13 +3228,21 @@ export default function App() {
                       ) : (
                         <div className="space-y-2">
                           {supervisedMembers.map((member) => {
-                            const memberDoneCount = tasks.filter(
+                            const memberTasks = tasks.filter(
                               (task) =>
                                 task.created_by === currentUser?.id &&
-                                task.status === 'done' &&
-                                (task.target_type === 'personal'
-                                  ? task.assignee_id === member.id
-                                  : task.target_type === 'team')
+                                (task.completed_by === member.id ||
+                                  (task.target_type === 'personal' &&
+                                    task.assignee_id === member.id))
+                            );
+                            const memberDoneCount = memberTasks.filter(
+                              (task) => task.status === 'done'
+                            ).length;
+                            const memberWellDoneCount = memberTasks.filter(
+                              (task) => task.review_status === 'well_done'
+                            ).length;
+                            const memberRevisionCount = memberTasks.filter(
+                              (task) => task.review_status === 'revision'
                             ).length;
                             return (
                               <article
@@ -3103,9 +3266,17 @@ export default function App() {
                                     {member.status || 'Status belum diatur'}
                                   </p>
                                 </div>
-                                <span className="shrink-0 rounded-md bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-300">
-                                  {memberDoneCount} tugas selesai
-                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="rounded-md bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-300">
+                                    {memberDoneCount} selesai
+                                  </span>
+                                  <span className="rounded-md bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-200">
+                                    🌟 {memberWellDoneCount}
+                                  </span>
+                                  <span className="rounded-md bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+                                    🔄 {memberRevisionCount}
+                                  </span>
+                                </div>
                               </article>
                             );
                           })}
@@ -3155,6 +3326,33 @@ export default function App() {
                         <p className="mt-1 text-[11px] text-slate-500">
                           {mentorName || 'Belum ada Leader pembimbing yang ditetapkan.'}
                         </p>
+                      </div>
+                      <div className="mb-5 rounded-lg border border-indigo-500/20 bg-indigo-500/5 p-3">
+                        <h4 className="text-xs font-semibold text-indigo-200">
+                          Ringkasan Kinerja Saya
+                        </h4>
+                        <div className="mt-3 grid grid-cols-3 gap-2">
+                          <div className="rounded-md bg-slate-950/70 p-2">
+                            <p className="text-lg font-semibold text-emerald-300">
+                              {memberCompletedTasks.length}
+                            </p>
+                            <p className="text-[10px] text-slate-500">Tugas selesai</p>
+                          </div>
+                          <div className="rounded-md bg-slate-950/70 p-2">
+                            <p className="text-lg font-semibold text-emerald-200">
+                              {memberCompletedTasks.filter(
+                                (task) => task.review_status === 'well_done'
+                              ).length}
+                            </p>
+                            <p className="text-[10px] text-slate-500">🌟 Well Done</p>
+                          </div>
+                          <div className="rounded-md bg-slate-950/70 p-2">
+                            <p className="text-lg font-semibold text-cyan-200">
+                              {memberOnTimeRate === null ? '—' : `${memberOnTimeRate}%`}
+                            </p>
+                            <p className="text-[10px] text-slate-500">Tepat waktu</p>
+                          </div>
+                        </div>
                       </div>
                       <div className="mb-3 flex items-center justify-between gap-3">
                         <h4 className="text-xs font-medium text-slate-300">Tugas Prioritas</h4>
@@ -3367,9 +3565,41 @@ export default function App() {
                                 />
                               ))}
                           </div>
-                          <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-6 text-slate-300">
-                            {message.content}
-                          </p>
+                          {message.content && (
+                            <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-6 text-slate-300">
+                              {message.content}
+                            </p>
+                          )}
+                          {message.attachment_url && message.attachment_type === 'image' && (
+                            <a
+                              href={message.attachment_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="mt-2 inline-block"
+                              aria-label={`Buka gambar ${message.attachment_name || 'lampiran'} ukuran penuh`}
+                            >
+                              <img
+                                src={message.attachment_url}
+                                alt={message.attachment_name || 'Lampiran gambar'}
+                                className="max-h-60 max-w-full cursor-pointer rounded-xl object-cover"
+                              />
+                            </a>
+                          )}
+                          {message.attachment_url && message.attachment_type === 'file' && (
+                            <a
+                              href={message.attachment_url}
+                              download={message.attachment_name || true}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="mt-2 flex w-fit max-w-full items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-indigo-200 transition hover:border-indigo-500/40 hover:bg-slate-800"
+                            >
+                              <FileText className="h-4 w-4 shrink-0 text-indigo-300" />
+                              <span className="truncate">
+                                {message.attachment_name || 'Unduh lampiran'}
+                              </span>
+                              <Download className="h-3.5 w-3.5 shrink-0" />
+                            </a>
+                          )}
                         </div>
                       </article>
                     );
@@ -3395,6 +3625,25 @@ export default function App() {
                   </div>
                 )}
                 <div className="mx-auto flex max-w-5xl items-end gap-3 rounded-xl border border-slate-800 bg-slate-900 p-2 focus-within:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() => chatAttachmentInputRef.current?.click()}
+                    disabled={!activeChannel || chatAttachmentBusy}
+                    aria-label="Lampirkan foto atau dokumen"
+                    title="Lampirkan foto atau dokumen"
+                    className="mb-0.5 rounded-lg p-2.5 text-slate-400 transition hover:bg-slate-800 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Paperclip className="h-4 w-4" />
+                  </button>
+                  <input
+                    ref={chatAttachmentInputRef}
+                    type="file"
+                    accept="image/*,.pdf,.doc,.docx,.xls,.xlsx"
+                    onChange={(event) => void handleChatAttachment(event)}
+                    disabled={!activeChannel || chatAttachmentBusy}
+                    className="hidden"
+                    aria-label="Pilih foto atau dokumen untuk dilampirkan"
+                  />
                   <textarea
                     value={newMessage}
                     onChange={(event) => {
@@ -3420,11 +3669,11 @@ export default function App() {
                     aria-label="Tulis pesan"
                     placeholder="Tulis pesan untuk tim..."
                     className="max-h-36 min-h-12 flex-1 resize-y bg-transparent px-2 py-1.5 text-sm text-slate-200 outline-none placeholder:text-slate-600"
-                    disabled={!activeChannel}
+                    disabled={!activeChannel || chatAttachmentBusy}
                   />
                   <button
                     type="submit"
-                    disabled={!newMessage.trim() || !activeChannel}
+                    disabled={!newMessage.trim() || !activeChannel || chatAttachmentBusy}
                     aria-label="Kirim pesan"
                     className="mb-0.5 rounded-lg bg-indigo-600 p-2.5 text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
                   >
@@ -3432,7 +3681,9 @@ export default function App() {
                   </button>
                 </div>
                 <p className="mt-2 text-center text-[10px] text-slate-600">
-                  Enter untuk mengirim · Shift + Enter untuk baris baru
+                  {chatAttachmentBusy
+                    ? 'Mengunggah lampiran...'
+                    : 'Enter untuk mengirim · Shift + Enter untuk baris baru'}
                 </p>
               </form>
             </section>
@@ -4183,6 +4434,26 @@ export default function App() {
               >
                 {selectedDocument ? (
                   <>
+                    {canEditDocument(selectedDocument) && (
+                      <div className="flex flex-wrap gap-2 border-b border-slate-800 bg-slate-950/60 px-4 py-3 sm:px-8">
+                        <button
+                          type="button"
+                          onClick={() => void applyDocumentTemplate('meeting')}
+                          disabled={busy}
+                          className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-50"
+                        >
+                          📋 Template Notulensi Rapat
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void applyDocumentTemplate('daily')}
+                          disabled={busy}
+                          className="rounded-lg border border-violet-500/25 bg-violet-500/10 px-3 py-2 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-50"
+                        >
+                          📝 Template Laporan Harian
+                        </button>
+                      </div>
+                    )}
                     <form onSubmit={handleSaveDocument} className="flex flex-col">
                       <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-4 py-3 sm:px-8">
                         <div className="min-w-0 flex-1">
@@ -4342,6 +4613,24 @@ export default function App() {
                       <Plus className="h-4 w-4" />
                       Buat notulensi pertama
                     </button>
+                    <div className="mt-3 flex flex-wrap justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void applyDocumentTemplate('meeting')}
+                        disabled={busy}
+                        className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-50"
+                      >
+                        📋 Template Notulensi Rapat
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void applyDocumentTemplate('daily')}
+                        disabled={busy}
+                        className="rounded-lg border border-violet-500/25 bg-violet-500/10 px-3 py-2 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-50"
+                      >
+                        📝 Template Laporan Harian
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
